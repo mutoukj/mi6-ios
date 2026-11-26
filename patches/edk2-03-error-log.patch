@@ -1,0 +1,47 @@
+--- a/boot/edk2-msm8998/Platforms/Msm8998FamilyPkg/Drivers/QcomFastboot/QcomFastboot.c
++++ b/boot/edk2-msm8998/Platforms/Msm8998FamilyPkg/Drivers/QcomFastboot/QcomFastboot.c
+@@ -14,6 +14,7 @@
+ #include <Library/DebugLib.h>
+ #include <Library/PcdLib.h>
+ #include "QcomUsb.h"
++#include "SagitBootError.h"
+ 
+ #define RX_SIZE (1024 * 1024)
+ STATIC EFI_GUID mUsbGuid = {0xd9d9ce48,0x44b8,0x4f49,{0x8e,0x3e,0x2a,0x3b,0x92,0x7d,0xc6,0xc1}};
+@@ -269,8 +270,36 @@
+   FreeAlignedPages(Write,Pages); FreeAlignedPages(Read,Pages); return Status;
+ }
+ STATIC EFI_STATUS Erase(CHAR8 *Name) { return EFI_UNSUPPORTED; }
++// Records are volatile EFI allocations, never NVRAM or partition writes.
++STATIC EFI_STATUS ReadBootError(CHAR8 *Name, CHAR8 *Value) {
++  EFI_GUID Guid=SAGIT_BOOT_ERROR_GUID;
++  SAGIT_BOOT_ERROR *Record=NULL;
++  UINTN Index, Offset, Count;
++  for(Index=0;Index<gST->NumberOfTableEntries;Index++)
++    if(CompareGuid(&gST->ConfigurationTable[Index].VendorGuid,&Guid))
++      Record=gST->ConfigurationTable[Index].VendorTable;
++  if(!Record || Record->Magic!=SAGIT_BOOT_ERROR_MAGIC || Record->Reserved || Record->Size>SAGIT_BOOT_ERROR_BYTES)
++    return EFI_NOT_FOUND;
++  if(!AsciiStrCmp(Name,"xnu-error")) AsciiSPrint(Value,61,"0x%lx",Record->Status);
++  else if(!AsciiStrCmp(Name,"xnu-log-size")) AsciiSPrint(Value,61,"0x%x",Record->Size);
++  else if(!AsciiStrnCmp(Name,"xnu-log:",8)) {
++    CONST CHAR8 *Hex="0123456789abcdef";
++    if(AsciiStrLen(Name+8)!=8) return EFI_INVALID_PARAMETER;
++    for(Index=8;Index<16;Index++) if(!((Name[Index]>='0' && Name[Index]<='9') || (Name[Index]>='a' && Name[Index]<='f'))) return EFI_INVALID_PARAMETER;
++    Offset=AsciiStrHexToUintn(Name+8);
++    if(Offset>Record->Size) return EFI_INVALID_PARAMETER;
++    Count=MIN((UINTN)30,Record->Size-Offset);
++    for(Index=0;Index<Count;Index++) {
++      UINT8 Byte=Record->Text[Offset+Index];
++      Value[Index*2]=Hex[Byte>>4]; Value[Index*2+1]=Hex[Byte&15];
++    }
++    Value[Count*2]=0;
++  } else return EFI_NOT_FOUND;
++  return EFI_SUCCESS;
++}
+ STATIC EFI_STATUS GetVar(CHAR8 *Name, CHAR8 *Value) {
+   Value[0]=0;
++  if(!AsciiStrnCmp(Name,"xnu-",4)) return ReadBootError(Name,Value);
+   if (!AsciiStrCmp(Name,"product")) AsciiStrCpyS(Value,61,(CHAR8 *)PcdGetPtr(PcdDeviceCodeName));
+   else if (!AsciiStrCmp(Name,"serialno")) AsciiStrCpyS(Value,61,"edk2-fastboot1");
+   else if (!AsciiStrCmp(Name,"version-bootloader")) AsciiStrCpyS(Value,61,"edk2-fastboot-1");

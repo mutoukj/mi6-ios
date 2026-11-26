@@ -1,0 +1,25 @@
+--- a/boot/edk2-msm8998/Platforms/Msm8998FamilyPkg/Drivers/QcomFastboot/QcomFastboot.c
++++ b/boot/edk2-msm8998/Platforms/Msm8998FamilyPkg/Drivers/QcomFastboot/QcomFastboot.c
+@@ -35,6 +35,13 @@
+ STATIC USB_DEVICE_DESCRIPTOR mDevice = {18,1,0x200,0,0,0,64,0x18d1,0xd00d,0x100,1,2,3,1};
+ STATIC CONFIG mConfig = {{9,2,sizeof(CONFIG),1,1,0,0x80,250},{9,4,0,0,2,0xff,0x42,3,0},{7,5,0x81,2,512,0},{7,5,1,2,512,0}};
+ STATIC QCOM_USB_QUALIFIER mQualifier = {10,6,0x200,0,0,0,64,1,0};
++// The installed UsbDeviceDxe dereferences its BOS pointer unconditionally for
++// GET_DESCRIPTOR(BOS), including when bcdUSB is 0x0200. Host enumeration can
++// request this descriptor. Supply USB 2.0 Extension capability with no LPM
++// support advertised; never pass NULL to that firmware request path.
++STATIC UINT8 mBos[] = {5,0x0f,12,0,1, 7,0x10,2,0,0,0,0};
++STATIC_ASSERT(sizeof(mBos)==12, "BOS total length must match the descriptor");
++
+ STATIC CHAR16 mManufacturer[] = {0x0310,L'E',L'D',L'K',L'2',L' ',L'D',L'X'};
+ STATIC CHAR16 mProduct[] = {0x031e,L'E',L'D',L'K',L'2',L' ',L'F',L'a',L's',L't',L'b',L'o',L'o',L't',L' '};
+ STATIC CHAR16 mSerial[] = {0x031e,L'e',L'd',L'k',L'2',L'-',L'f',L'a',L's',L't',L'b',L'o',L'o',L't',L'1'};
+@@ -136,7 +143,7 @@
+   if (EFI_ERROR(Status)) return Status;
+   }
+   DEBUG((DEBUG_ERROR,"Qualcomm USB protocol ready\r\n"));
+-  Status = mUsb->Start(&mDevice,&Configs,&mQualifier,NULL,4,mStrings);
++  Status = mUsb->Start(&mDevice,&Configs,&mQualifier,mBos,4,mStrings);
+   DEBUG((DEBUG_ERROR,"Qualcomm USB Start: %r, revision %lx\r\n",Status,mUsb->Revision));
+   if (EFI_ERROR(Status)) return Status;
+   Status = mUsb->Allocate(RX_SIZE,&mRx);

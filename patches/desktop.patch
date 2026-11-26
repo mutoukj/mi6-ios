@@ -1,0 +1,403 @@
+--- a/boot/bridge/entry/uefi.c
++++ b/boot/bridge/entry/uefi.c
+@@ -6,6 +6,7 @@
+ #include <Protocol/Rng.h>
+ #include "../core/bridge.h"
+ #include "../platform/boot_log.h"
++#include "../platform/SagitBootError.h"
+ #include "../platform/watchdog.h"
+ #ifdef BRIDGE_FASTBOOT_SERVICE
+ #include "../services/fastboot.h"
+@@ -734,6 +735,28 @@
+     }
+     return original_output(out, text);
+ }
++// Called only when the bridge returns to live EFI boot services.
++// The allocation outlives UnloadImage and is replaced on a later failed attempt.
++static void retain_boot_error(EFI_SYSTEM_TABLE *st, EFI_STATUS status) {
++    EFI_GUID guid=SAGIT_BOOT_ERROR_GUID;
++    SAGIT_BOOT_ERROR *record=NULL,*previous=NULL;
++    for (UINTN i=0;i<st->NumberOfTableEntries;i++) {
++        EFI_GUID *g=&st->ConfigurationTable[i].VendorGuid;
++        if (g->Data1==guid.Data1 && g->Data2==guid.Data2 && g->Data3==guid.Data3) {
++            unsigned same=1;
++            for(unsigned j=0;j<8;j++) if(g->Data4[j]!=guid.Data4[j]) same=0;
++            if(same) previous=st->ConfigurationTable[i].VendorTable;
++        }
++    }
++    if (EFI_ERROR(st->BootServices->AllocatePool(EfiBootServicesData,sizeof(*record),(void **)&record))) return;
++    record->Magic=SAGIT_BOOT_ERROR_MAGIC;
++    record->Status=status;
++    record->Reserved=0;
++    record->Size=bridge_log_copy(record->Text,sizeof(record->Text));
++    EFI_STATUS saved=st->BootServices->InstallConfigurationTable(&guid,record);
++    if(EFI_ERROR(saved)) st->BootServices->FreePool(record);
++    else if(previous && previous->Magic==SAGIT_BOOT_ERROR_MAGIC) st->BootServices->FreePool(previous);
++}
+ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
+     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *out = st->ConOut;
+     if (out) { original_output = out->OutputString; out->OutputString = logged_output; }
+@@ -742,6 +765,7 @@
+ #ifdef BRIDGE_FASTBOOT_SERVICE
+     if (fastboot_service.system) bridge_fastboot_destroy(&fastboot_service);
+ #endif
++    if (EFI_ERROR(status)) retain_boot_error(st,status);
+     if (out) out->OutputString = original_output;
+     return status;
+ }
+--- a/boot/bridge/handoff/ufs_handoff.c
++++ b/boot/bridge/handoff/ufs_handoff.c
+@@ -77,6 +77,8 @@
+     if(!(rd(0x1da40dc)&(1u<<26)) || !(rd(0x1da7d60)&1))return -1;
+     return 0;
+ }
++#include "sagit_ufs_root.h"
++
+ int bridge_ufs_prepare(EFI_BOOT_SERVICES *bs,void *apple_tree) {
+     tree=apple_tree;
+     uint32_t len;void *v=dt_property(tree,"storage@1da4000","qcom,ufs-handoff-version",&len);
+@@ -98,42 +100,20 @@
+     EFI_PHYSICAL_ADDRESS memory=0;
+     if(EFI_ERROR(bs->AllocatePages(AllocateAnyPages,EfiLoaderData,8,&memory)))return -6;
+     area=(void *)(uintptr_t)memory;memset(area,0,32768);
+-    EFI_GUID bg=EFI_BLOCK_IO_PROTOCOL_GUID;EFI_HANDLE *handles=0;UINTN count=0;
+-    if(EFI_ERROR(bs->LocateHandleBuffer(ByProtocol,&bg,0,&count,&handles)))return -7;
+-    int found=0;
+-    for(UINTN i=0;i<count;i++) {
+-        EFI_BLOCK_IO_PROTOCOL *b=0;
+-        if(EFI_ERROR(bs->HandleProtocol(handles[i],&bg,(void **)&b)) || !b || !b->Media || b->Media->LogicalPartition)continue;
+-        if(b->Media->BlockSize!=4096 || b->Media->LastBlock!=13895679)continue;
+-        if(EFI_ERROR(b->FlushBlocks(b)) || EFI_ERROR(b->ReadBlocks(b,b->Media->MediaId,1,4096,area+16384)))continue;
+-        // Exact GPT disk identity, not merely a coincidentally matching capacity.
+-        const unsigned char id[]={0x32,0x1b,0x10,0x98,0xe2,0xbb,0xf2,0x4b,0xa0,0x6e,0x2b,0xb3,0x3d,0,0x0c,0x20};
+-        int equal=1;for(unsigned j=0;j<16;j++)if(area[16384+56+j]!=id[j])equal=0;
+-        if(!equal)continue;
+-        uint64_t table_lba;memcpy(&table_lba,area+16384+72,8);
+-        if(table_lba!=2 || EFI_ERROR(b->ReadBlocks(b,b->Media->MediaId,table_lba,4096,area+20480)))continue;
+-        const unsigned char partition_id[]={0x4d,0xf0,0xa2,0x1a,0x40,0xe4,0x33,0x46,0xb4,0x55,0xce,0xb4,0x54,0xf3,0x43,0x1e};
+-        for(unsigned entry=0;entry<32;entry++) {
+-            unsigned char *p=area+20480+entry*128;
+-            equal=1;for(unsigned j=0;j<16;j++)if(p[16+j]!=partition_id[j])equal=0;
+-            if(equal) {memcpy(&apfs_lba,p+32,8);break;}
+-        }
+-        if(!apfs_lba)continue;
+-        // UFSDxe leaves its completed UTRD in memory. Recover the actual LU number.
+-        uint64_t address=rd(0x1da4050)|((uint64_t)rd(0x1da4054)<<32);
+-        if(address<0x80000000 || address>0x1ffffffffULL)continue;
+-        struct transfer *t=(void *)(uintptr_t)address;cache(t,1024,1);
+-        for(unsigned slot=0;slot<32;slot++) {
+-            uint64_t cmd=t[slot].command;
+-            if(cmd<0x80000000 || cmd>0x1ffffffffULL)continue;
+-            unsigned char *p=(void *)(uintptr_t)cmd;cache(p,512,1);
+-            if(p[0]!=1 || p[2]>7 || (p[16]!=0x28 && p[16]!=0x88))continue;
+-            lun=p[2];found=1;break;
+-        }
+-        break;
+-    }
+-    bs->FreePool(handles);
+-    if(!found)return -8;
++    EFI_BLOCK_IO_PROTOCOL *disk = find_apfs_root(bs, area + 20480);
++    if (!disk) {
++        bs->FreePages(memory, 8);
++        area = NULL;
++        return -8;
++    }
++    // Read the parent GPT last, tying the recovered LUN to this exact I/O.
++    if (read_storage_block(disk, 1, area + 16384) ||
++        !same_bytes(area + 16384, "EFI PART", 8) || read_firmware_lun()) {
++        bridge_puts("[UFS handoff] could not associate firmware GPT read with one UFS LUN\n");
++        bs->FreePages(memory, 8);
++        area = NULL;
++        return -11;
++    }
+     static const uint16_t attrs[]={0x1583,0x1568,0x1580,0x1560,0x156a,0x1571};
+     for(unsigned i=0;i<6;i++)if(uic(1,(uint32_t)attrs[i]<<16,0,&gear[i]))return -9;
+     if(!gear[0] || gear[0]>3 || !gear[1] || gear[1]>3 || gear[2]!=1 || gear[3]!=1 || gear[4]!=2)return -10;
+@@ -226,7 +206,7 @@
+     int result=physical_read(1);if(result)return -10+result;
+     for(unsigned j=0;j<4096;j++)if(area[12288+j]!=area[16384+j])return -13;
+     result=physical_read(apfs_lba);if(result)return -20+result;
+-    if(rd((uintptr_t)area+12288+32)!=0x4253584e)return -23;
++    if(!paired_apfs_header(area+12288))return -23;
+     // XNU gets a stopped controller; it will allocate its own DMA lists.
+     wr(0x1da4060,0);wr(0x1da4034,0);if(wait_reg(0x34,1,0,100000))return -24;
+     if(put32("qcom,ufs-hs-gear",gear[0]<gear[1]?gear[0]:gear[1]) ||
+--- a/boot/bridge/menu/boot_menu.c
++++ b/boot/bridge/menu/boot_menu.c
+@@ -4,7 +4,7 @@
+ #include <Protocol/DevicePath.h>
+ #include <Protocol/SimpleTextInEx.h>
+ #include <Protocol/GraphicsOutput.h>
+-#include <Protocol/SerialIo.h>
++#include "../platform/boot_log.h"
+ 
+ static EFI_GUID input_guid = EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL_GUID;
+ static EFI_GUID path_guid = EFI_DEVICE_PATH_PROTOCOL_GUID;
+@@ -45,14 +45,10 @@
+         (key->ScanCode || key->UnicodeChar);
+ }
+ 
+-// Keep UART diagnostics separate from ConOut: writing the firmware text console
+-// during a graphical redraw can paint over the back buffer and cause flashing.
+-static void serial_log(EFI_SYSTEM_TABLE *st, const struct bridge_boot_menu_config *config,
++// Menu diagnostics use the existing bounded RAM log. Firmware serial
++// devices may require board-specific clocks and must not block a redraw.
++static void serial_log(const struct bridge_boot_menu_config *config,
+                        unsigned selected, int remaining) {
+-    if (!st->BootServices->LocateProtocol) return;
+-    EFI_GUID guid = EFI_SERIAL_IO_PROTOCOL_GUID;
+-    EFI_SERIAL_IO_PROTOCOL *serial = NULL;
+-    if (EFI_ERROR(st->BootServices->LocateProtocol(&guid, NULL, (void **)&serial)) || !serial || !serial->Write) return;
+     char line[256];
+     const char *prefix = "[bridge menu] ";
+     UINTN n = 0;
+@@ -63,7 +59,8 @@
+         line[n++] = label[i] < 128 ? (char)label[i] : '?';
+     const char *state = remaining < 0 ? " | waiting for input\r\n" : " | automatic boot pending\r\n";
+     while (*state) line[n++] = *state++;
+-    serial->Write(serial, &n, line);
++    line[n] = 0;
++    bridge_log_puts(line);
+ }
+ 
+ static int draw(EFI_SYSTEM_TABLE *st, struct menu_graphics *graphics,
+@@ -92,7 +89,7 @@
+                 struct bridge_menu_surface surface = {(uint32_t *)graphics->pixels, w, h, w};
+                 if (!bridge_menu_render(&surface, &view) &&
+                     !EFI_ERROR(gop->Blt(gop, graphics->pixels, EfiBltBufferToVideo, 0, 0, 0, 0, w, h, w * sizeof(*graphics->pixels)))) {
+-                    serial_log(st, config, selected, remaining);
++                    serial_log(config, selected, remaining);
+                     return 1;
+                 }
+             }
+--- a/boot/bridge/platform/boot_log.h
++++ b/boot/bridge/platform/boot_log.h
+@@ -2,3 +2,5 @@
+ #pragma once
+ void bridge_log_puts(const char *);
+ void bridge_log_publish(void *tree);
++
++unsigned bridge_log_copy(char *, unsigned);
+--- a/boot/bridge/platform/platform.c
++++ b/boot/bridge/platform/platform.c
+@@ -7,6 +7,13 @@
+ static struct bridge_boot_log boot_log;
+ void bridge_log_puts(const char *s) {
+     while (*s) bridge_boot_log_putc(&boot_log, (uint8_t)*s++);
++}
++unsigned bridge_log_copy(char *destination, unsigned capacity) {
++    unsigned used=boot_log.used;
++    if (used>BRIDGE_BOOT_LOG_BYTES) used=BRIDGE_BOOT_LOG_BYTES;
++    unsigned count=used<capacity?used:capacity;
++    memcpy(destination,boot_log.bytes+used-count,count);
++    return count;
+ }
+ void bridge_log_publish(void *tree) {
+     uint32_t size = 0;
+--- a/tools/apfs-image/update_test.go
++++ b/tools/apfs-image/update_test.go
+@@ -32,7 +32,8 @@
+ 		t.Fatal(err)
+ 	}
+ 	patch := filepath.Join(d, "setup.delta")
+-	updatePlan([]string{"--source", path, "--development-setup-complete", "--output", patch})
++	setupManifest := fixturePolicyManifest(data, filepath.Join(d, "policy-fixture"), false, true)
++	updatePlan([]string{"--source", path, "--data-overlay", setupManifest, "--output", patch})
+ 
+ 	raw := must(os.ReadFile(patch))
+ 	count := binary.LittleEndian.Uint64(raw[16:])
+@@ -77,7 +78,7 @@
+ 	if err := json.Unmarshal(must(os.ReadFile(patch+".json")), &report); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if report["development_setup_complete"] != true || report["device_written"] != false {
++	if report["data_overlay"] != setupManifest || report["device_written"] != false {
+ 		t.Fatalf("unexpected Setup patch report: %#v", report)
+ 	}
+ }
+--- a/tools/gpu-compiler/system-shaders.py
++++ b/tools/gpu-compiler/system-shaders.py
+@@ -53,7 +53,7 @@
+          '-I'+subprocess.check_output([tc.host('llvm-config'),'--includedir'],text=True).strip(),
+          *[str(source/f) for f in ['SystemShaderTool.cpp','AIRRuntime.cpp','Compiler.cpp','MSL.cpp']],
+          str(library),*flags,'-Wl,-rpath,'+str(library.parent),'-o',str(helper)]
+-    manifest=json.loads(a.manifest.read_text());inputs={str(a.manifest.relative_to(ROOT)):sha(a.manifest.read_bytes())}
++    manifest=json.loads(a.manifest.read_text());inputs={os.path.relpath(a.manifest, ROOT):sha(a.manifest.read_bytes())}
+     if a.firmware_report:
+         from project.firmware import load_firmware_report
+         firmware=load_firmware_report(a.firmware_report)
+@@ -69,7 +69,7 @@
+         path=ROOT/item['path'];data=path.read_bytes()
+         if sha(data)!=item['sha256']:raise RuntimeError('Pinned AIR/library changed: '+str(path))
+         inputs[item['path']]=item['sha256']
+-    for p in paths:inputs[str(p.relative_to(ROOT))]=sha(p.read_bytes())
++    for p in paths:inputs[os.path.relpath(p, ROOT)]=sha(p.read_bytes())
+     versions={tool:subprocess.check_output([tc.host(tool),'--version'],text=True).strip()
+               for tool in ['clang++','llvm-config']}
+     signature=sha(json.dumps({'inputs':inputs,'command':cmd,'tool_versions':versions},sort_keys=True).encode())
+@@ -153,7 +153,7 @@
+             if effective:
+                 lines+=['static const Constant '+tag+'Constants[]={'+','.join('{%d,%d,%s}'%(i,t,cbytes(bytes.fromhex(h))) for i,t,h in effective)+'};']
+             variants.append('{%s,%d,%sData,sizeof(%sData)}'%(tag+'Constants' if effective else 'nullptr',len(effective),tag,tag))
+-            row['variants'].append({'constants':effective,'image':str(image.relative_to(ROOT)),'sha256':sha(data),'packed_bytes':len(packed),'diagnostic':result.stderr.strip()})
++            row['variants'].append({'constants':effective,'image':os.path.relpath(image, ROOT),'sha256':sha(data),'packed_bytes':len(packed),'diagnostic':result.stderr.strip()})
+             variant_total+=1
+         if (digest,name) in required and not variants:raise RuntimeError('Required system entry has no compiled variant: '+name)
+         if decl:lines+=['static const Declaration S%dDeclarations[]={%s};'%(n,','.join('{%s,%d,%d,%s}'%(quoted(d['name']),d['index'],d['type'],'true' if d['required'] else 'false') for d in decl))]
+--- a/tools/kernelcache_patcher/Patcher.cpp
++++ b/tools/kernelcache_patcher/Patcher.cpp
+@@ -392,7 +392,7 @@
+     if (insn[start].id != ARM64_INS_CSET || set.op_count != 1
+         || set.operands[0].type != ARM64_OP_REG
+         || set.operands[0].reg < ARM64_REG_W0 || set.operands[0].reg > ARM64_REG_W30
+-        || insn[start+1].id != ARM64_INS_MOV || mov.op_count != 2
++        || (insn[start+1].id != ARM64_INS_MOV && insn[start+1].id != ARM64_INS_MOVZ) || mov.op_count != 2
+         || mov.operands[0].type != ARM64_OP_REG
+         || mov.operands[0].reg < ARM64_REG_W0 || mov.operands[0].reg > ARM64_REG_W30
+         || mov.operands[0].reg == set.operands[0].reg || !immediate(mov.operands[1], 255)
+--- a/tools/project/build/bridge.py
++++ b/tools/project/build/bridge.py
+@@ -1547,7 +1547,7 @@
+     bluetooth_firmware = configure_bluetooth_firmware(tree,args.bluetooth_firmware) if args.bluetooth_firmware else None
+     apfs_root = configure_apfs_root(tree, json.loads(args.apfs_report.read_text())) if args.apfs_report else None
+     filesystem_policy = configure_firmware_filesystems(tree, args.firmware_report, out,
+-        ROOT/'tools/prefix/bin/ipsw') if args.firmware_report else None
++        ROOT/'tools/prefix/libexec/ipsw/ipsw') if args.firmware_report else None
+     if args.development_no_sep:
+         if not filesystem_policy:
+             parser.error('--development-no-sep requires --firmware-report')
+--- a/tools/project/build/clients.py
++++ b/tools/project/build/clients.py
+@@ -1,5 +1,6 @@
+ """Native IOKit diagnostic client builds."""
+ import json
++import os
+ from pathlib import Path
+ import re
+ import subprocess
+@@ -88,15 +89,15 @@
+     data = output.read_bytes()
+     if struct.unpack_from('<4I', data) != (0xfeedfacf,0x100000c,0,6 if bundle or loadable else 2):
+         raise RuntimeError('user binary has the wrong arm64 Mach-O type')
+-    report = {'status':'cross-linked-offline', 'hardware_tested':False, 'path':str(output.relative_to(build_state.ROOT)),
++    report = {'status':'cross-linked-offline', 'hardware_tested':False, 'path':os.path.relpath(output, build_state.ROOT),
+               'sha256':_component_native.digest(output),'source_sha256':_component_native.digest(sources[0]),'iokit_exports_verified':symbols,
+-              'inputs':{str(path.relative_to(build_state.ROOT)):_component_native.digest(path) for path in
++              'inputs':{os.path.relpath(path, build_state.ROOT):_component_native.digest(path) for path in
+                         [*sources, *((build_state.TOOLS / path).resolve() for path in headers)]}}
+     if signature:report['signature']=signature
+     if entitlements:
+         for path in [build_state.SELF,build_state.ROOT/'tools/project/firmware/macho.py',
+                      build_state.ROOT / 'tools/sdk/iPhoneOS18.6.sdk/usr/lib/system/libxpc.tbd']:
+-            report['inputs'][str(path.relative_to(build_state.ROOT))]=_component_native.digest(path)
++            report['inputs'][os.path.relpath(path, build_state.ROOT)]=_component_native.digest(path)
+     if bundle:
+         protocol_versions={name:int(re.search(r'\bVersion\s*=\s*(\d+)',
+             (build_state.DRIVERS_ROOT/('include/GPU'+name+'Protocol.h')).read_text()).group(1)) for name in ('Shader','JIT','Surface')}
+@@ -310,10 +311,10 @@
+                        'frameworks':['IOKit', 'CoreFoundation', *frameworks],
+                        'exports':['QcomMTLCreateDevice', 'QcomMTLCreateSystemDefaultDevice', 'QcomMTLEncodeComposition']})
+     for library in libraries:
+-        report['inputs'][str(library.relative_to(build_state.ROOT))] = _component_native.digest(library)
++        report['inputs'][os.path.relpath(library, build_state.ROOT)] = _component_native.digest(library)
+     if protocol:
+         for name in ([protocol] if isinstance(protocol, str) else protocol):
+             path = build_state.DRIVERS_ROOT / 'include' / name
+-            report['inputs'][str(path.relative_to(build_state.ROOT))] = _component_native.digest(path)
++            report['inputs'][os.path.relpath(path, build_state.ROOT)] = _component_native.digest(path)
+     Path(str(output)+'.json').write_text(json.dumps(report,indent=2)+'\n')
+     print('Built arm64 iOS ' + ('Metal adapter: ' if bundle else 'IOKit client: ') + str(output))
+--- a/tools/project/build/edk2/target-gcc.sh
++++ b/tools/project/build/edk2/target-gcc.sh
+@@ -1,4 +1,8 @@
+ #!/usr/bin/env bash
+ # SimpleInit supplies its own pre-C23 stdbool.h.
+ set -euo pipefail
+-exec /usr/bin/aarch64-none-linux-gnu-gcc -std=gnu17 "$@"
++if [ -x /usr/bin/aarch64-none-linux-gnu-gcc ]; then
++    exec /usr/bin/aarch64-none-linux-gnu-gcc -std=gnu17 "$@"
++fi
++# Ubuntu packages the same GNU/Linux AArch64 target without "none".
++exec /usr/bin/aarch64-linux-gnu-gcc -std=gnu17 "$@"
+--- a/tools/project/build/gpu.py
++++ b/tools/project/build/gpu.py
+@@ -448,11 +448,11 @@
+   cpp_args: ['-fexceptions', '-Wno-deprecated-declarations'],
+   link_args: host_machine.system() == 'darwin' ? ['-Wl,-install_name,@loader_path/QcomGPUCompiler.dylib', '-Wl,-adhoc_codesign'] : [],
+   include_directories: [inc_freedreno, inc_include, inc_src, inc_mesa, inc_mapi, inc_gallium, inc_gallium_aux,
+-    include_directories('@QCOM_LLVM_HEADERS@'), include_directories('@QCOM_PROTOCOL_HEADERS@')],
++    include_directories('@QCOM_LLVM_HEADERS@'), include_directories('@QCOM_PROTOCOL_HEADERS@')] + (host_machine.system() == 'darwin' ? [] : [include_directories('@QCOM_HOST_LLVM_HEADERS@')]),
+   dependencies: [idep_nir, idep_mesautil, qcom_llvm],
+   link_with: [libfreedreno_ir3, libglsl_standalone],
+   build_by_default: false)
+-'''.replace('@QCOM_LLVM_HEADERS@',str(llvm_headers)).replace('@QCOM_PROTOCOL_HEADERS@',str(build_state.DRIVERS_ROOT/'include'))
++'''.replace('@QCOM_LLVM_HEADERS@',str(llvm_headers)).replace('@QCOM_PROTOCOL_HEADERS@',str(build_state.DRIVERS_ROOT/'include')).replace('@QCOM_HOST_LLVM_HEADERS@',str(llvm_include))
+     if meson_file.read_text() != text: meson_file.write_text(text)
+     cross = root / 'ios.ini'
+     # Direct Clang invocation keeps Meson probes and final objects on the same
+@@ -517,8 +517,8 @@
+             raise RuntimeError('iOS LLVM lacks direct AIR compiler C export '+symbol)
+     report = {'target':'arm64-apple-ios18.6','cpu_isa':'armv8-a+crc+crypto','mesa_commit':json.loads((build_state.TOOLS/'gpu-compiler/Source.json').read_text())['commit'],
+               'runtime_llvm_c_exports':llvm_symbols,
+-              'hardware_tested':False, 'libraries':{str(p.relative_to(build_state.ROOT)):_component_native.digest(p) for p in libraries},
+-              'sources':{str(p.relative_to(build_state.ROOT)):_component_native.digest(p) for p in [build_state.SELF,build_state.TOOLS/'gpu-compiler/Source.json',
++              'hardware_tested':False, 'libraries':{os.path.relpath(p, build_state.ROOT):_component_native.digest(p) for p in libraries},
++              'sources':{os.path.relpath(p, build_state.ROOT):_component_native.digest(p) for p in [build_state.SELF,build_state.TOOLS/'gpu-compiler/Source.json',
+                   build_state.TOOLS/'gpu-compiler/Backend.c',build_state.TOOLS/'gpu-compiler/Interface.h',build_state.TOOLS/'gpu-compiler/Compiler.h',
+                   build_state.TOOLS/'gpu-compiler/AIRNIR.cpp',build_state.TOOLS/'gpu-compiler/AIRNIR.h',build_state.TOOLS/'gpu-compiler/AIRNIRLowering.h',
+                   build_state.DRIVERS_ROOT/'include/GPUJITProtocol.h',build_state.DRIVERS_ROOT/'include/GPUShaderInterface.h',
+@@ -588,7 +588,7 @@
+               build_state.DRIVERS_ROOT / 'include/GPUShaderProtocol.h', build_state.DRIVERS_ROOT / 'include/GPUShaderInterface.h', build_state.DRIVERS_ROOT / 'include/GPUJITProtocol.h']
+     generated = build_state.BUILD / 'obj/drivers/generated/GPU'
+     manifest = generated / 'shaders.json'; header = generated / 'GPUPrograms.h'
+-    hashes = {str(p.relative_to(build_state.ROOT)):_component_native.digest(p) for p in inputs}
++    hashes = {os.path.relpath(p, build_state.ROOT):_component_native.digest(p) for p in inputs}
+     if manifest.exists() and header.exists():
+         previous = json.loads(manifest.read_text())
+         cached = previous.get('generated_sha256', {})
+@@ -692,7 +692,7 @@
+     lines += ['};','inline const GPU::Shader::Program *lookup(uint32_t id) {',
+               'return id && id <= sizeof(Programs)/sizeof(Programs[0]) ? &Programs[id-1] : nullptr;', '}']
+     library = {'schema':'QcomMTLLibrary','version':1,'registry':f'{registry:016x}',
+-        'sources':[{ 'source':p.read_text(), 'names':[v['metadata']['name'] for v in programs if v['source']==str(p.relative_to(build_state.ROOT))]} for p in sources if p.suffix=='.metal'],
++        'sources':[{ 'source':p.read_text(), 'names':[v['metadata']['name'] for v in programs if v['source']==os.path.relpath(p, build_state.ROOT)]} for p in sources if p.suffix=='.metal'],
+         'binaries':binary_libraries,
+         'functions':[{'id':p['metadata']['id'],'name':p['metadata']['name'],'stage':p['metadata']['stage']} for p in programs]}
+     blob = json.dumps(library,sort_keys=True,separators=(',',':'))
+--- a/tools/project/build/native.py
++++ b/tools/project/build/native.py
+@@ -281,7 +281,7 @@
+         (build_state.PREFIX / 'libexec/mig-driver').write_text(driver)
+         (build_state.PREFIX / 'libexec/mig-driver').chmod(0o755)
+     for name in ('libmacho', 'libstuff'):
+-        source = build_state.BUILD / f'host/cctools/{name}/.libs/{name}.a'
++        source = build_state.BUILD / f'obj/host/cctools/{name}/.libs/{name}.a'
+         if source.exists():
+             shutil.copy2(source, build_state.PREFIX / f'lib/{name}.a')
+         elif not (build_state.PREFIX / f'lib/{name}.a').exists():
+@@ -408,6 +408,8 @@
+         for arg in args:
+             if arg == '-fno-branch-target-identification':
+                 new.append('-mbranch-protection=none')
++            elif arg == '-fc++-static-destructors=none':
++                new.append('-fno-c++-static-destructors')
+             elif arg in ('-lcc_kext', '-lfirehose_kernel'):
+                 new.append(str(build_state.SDK / 'usr/local/lib/kernel' / build_state.TARGET.lower() / ('lib' + arg[2:] + '.a')))
+             else:
+--- a/drivers/input/QcomButtons/ButtonState.h
++++ b/drivers/input/QcomButtons/ButtonState.h
+@@ -2,12 +2,12 @@
+ #pragma once
+ #include <stdint.h>
+ namespace QcomButton {
+-// Consumer Power, Volume Increment, Volume Decrement; three independent bits
++// Consumer Power, Home (volume-up fallback), Volume Decrement; three independent bits
+ // allow chords and simultaneous releases without synthesizing key repeats.
+ constexpr uint8_t ReportDescriptor[] = {
+     0x05,0x0c, 0x09,0x01, 0xa1,0x01,
+     0x15,0x00, 0x25,0x01, 0x75,0x01, 0x95,0x03,
+-    0x09,0x30, 0x09,0xe9, 0x09,0xea, 0x81,0x02,
++    0x09,0x30, 0x09,0x40, 0x09,0xea, 0x81,0x02,
+     0x75,0x05, 0x95,0x01, 0x81,0x03, 0xc0
+ };
+ inline unsigned reportBit(unsigned usage) { return usage==0x30 ? 0 : usage==0xe9 ? 1 : 2; }

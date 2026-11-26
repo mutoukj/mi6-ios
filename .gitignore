@@ -1,0 +1,12 @@
+/work/
+/ios_sagit/
+__pycache__/
+*.ipsw
+*.apfs
+*.img
+*.efi
+*.fd
+*.mbn
+*.fw
+*.fw2
+*.zip

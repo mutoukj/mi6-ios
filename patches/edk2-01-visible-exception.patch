@@ -1,0 +1,38 @@
+--- a/boot/edk2-msm8998/Common/edk2/ArmPkg/Library/DefaultExceptionHandlerLib/AArch64/DefaultExceptionHandler.c
++++ b/boot/edk2-msm8998/Common/edk2/ArmPkg/Library/DefaultExceptionHandlerLib/AArch64/DefaultExceptionHandler.c
+@@ -211,6 +211,24 @@
+     AsciiPrint (Buffer);
+   }
+ 
++  // Print raw state before the optional image/stack walker can fault.
++  // This is intentionally allocation-free and remains visible without UART.
++  if ((gST != NULL) && (gST->ConOut != NULL)) {
++    AsciiPrint ("\nSAGIT_BOOT_FAULT_003\n");
++    AsciiPrint ("PC  %016lx\nLR  %016lx\nSP  %016lx\n",
++      SystemContext.SystemContextAArch64->ELR,
++      SystemContext.SystemContextAArch64->LR,
++      SystemContext.SystemContextAArch64->SP);
++    AsciiPrint ("ESR %016lx\nFAR %016lx\n",
++      SystemContext.SystemContextAArch64->ESR,
++      SystemContext.SystemContextAArch64->FAR);
++    AsciiPrint ("X0  %016lx\nX1  %016lx\nX2  %016lx\nX3  %016lx\n",
++      SystemContext.SystemContextAArch64->X0,
++      SystemContext.SystemContextAArch64->X1,
++      SystemContext.SystemContextAArch64->X2,
++      SystemContext.SystemContextAArch64->X3);
++  }
++
+   DEBUG_CODE_BEGIN ();
+   CHAR8   *Pdb, *PrevPdb;
+   UINTN   ImageBase;
+@@ -221,6 +239,10 @@
+ 
+   PrevPdb = Pdb = GetImageName (SystemContext.SystemContextAArch64->ELR, &ImageBase, &PeCoffSizeOfHeader);
+   if (Pdb != NULL) {
++    if ((gST != NULL) && (gST->ConOut != NULL)) {
++      AsciiPrint ("IMAGE %a\nBASE %016lx\nRVA  %016lx\n",
++        BaseName (Pdb), ImageBase, SystemContext.SystemContextAArch64->ELR - ImageBase);
++    }
+     DEBUG ((
+       DEBUG_ERROR,
+       "PC 0x%012lx (0x%012lx+0x%08x) [ 0] %a\n",

@@ -1,0 +1,18 @@
+{
+  "upstream_revision": "673f85070fe9f7872793015eb230a5c3987d4a8c",
+  "firmware": "18.7.10 (22H374)",
+  "board": "sagit",
+  "device_configuration": "6 GB RAM / 128 GB storage",
+  "boot_method": "stock fastboot boot with a locally installed matching APFS image",
+  "tested_boot_sha256": "d11f05fbe5dfc74d40c38115016c4f505a642c0ec0f641d7a2897f2de430ce47",
+  "tested_apfs_sha256": "4ad9f5fac6d5e78b486915b24e49ee833a77198196c9c5accc6b8855c95be0d5",
+  "installed_apfs_readback_matches": true,
+  "apple_usb_version_query_succeeded": true,
+  "volume_up_opened_desktop": true,
+  "screen_stayed_on_for_30_seconds_with_auto_lock_never": true,
+  "display_wake_fix_verified": false,
+  "wifi_operational": false,
+  "capacitive_keys_included": false,
+  "published_sources_verified_in_clean_checkout": true,
+  "published_entry_point_full_rebuild_verified": false
+}
